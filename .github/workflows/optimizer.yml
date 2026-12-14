@@ -87,4 +87,4 @@ jobs:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
         run: |
           echo "Starting scheduler.py to pause for 2 minutes and trigger restart.yml..."
-          python scheduler-interact.py
+          python scheduler.py
