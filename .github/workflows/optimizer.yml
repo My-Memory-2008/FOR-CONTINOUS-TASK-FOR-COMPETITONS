@@ -1,0 +1,91 @@
+name: Continuous Qwen Optimization Loop
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Backup trigger every 6 hours in case of runner cancellation
+    - cron: '0 */6 * * *'
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  run-qwen-evolution:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340 # 5h 40m hard cutoff
+
+    steps:
+      - name: Checkout Repository Codebase
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: Setup Python Environment
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: 'pip'
+
+      - name: Install System Dependencies & C++ Compiler
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y g++ build-essential curl
+
+      - name: Install Python Dependencies
+        run: |
+          pip install requests
+
+      - name: Install Ollama Core Engine
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+
+      - name: Start Ollama Server
+        run: |
+          ollama serve &
+          echo "Waiting for Ollama server to boot..."
+          until curl -s http://127.0.0.1:11434 > /dev/null; do
+            sleep 1
+          done
+          echo "Ollama server is up and running!"
+
+      - name: Download Local Qwen Coder Model
+        run: |
+          echo "Pulling Qwen2.5-Coder 1.5B (optimized for fast CPU code synthesis)..."
+          ollama pull qwen2.5-coder:1.5b
+          echo "Model downloaded successfully!"
+
+      - name: Run 5.25-Hour Optimization Loop
+        run: |
+          python optimizer.py
+
+      - name: Commit and Save Evolution Progress
+        if: always()
+        run: |
+          git config --global user.name "Qwen Optimization Agent"
+          git config --global user.email "actions@github.com"
+
+          BRANCH=${GITHUB_REF##*/}
+          echo "Syncing changes on branch: $BRANCH"
+
+          # Safely stash any dirty/unstaged changes to prevent rebase errors
+          git stash --include-untracked || true
+          git pull --rebase origin $BRANCH || true
+          git stash pop || true
+
+          # Stage best solution, memory log, and score files
+          git add best_solution.cpp memory.txt best_score.txt evolution_log.csv
+
+          SCORE=$(cat best_score.txt 2>/dev/null || echo "Update")
+          git commit -m "Auto-Evolution: Best Score $SCORE [skip ci]" || exit 0
+          git push origin $BRANCH
+
+      - name: Self-Trigger Next Workflow Execution
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          BRANCH=${GITHUB_REF##*/}
+          echo "[*] Triggering next continuous cycle on branch: $BRANCH"
+          gh workflow run optimizer.yml --ref $BRANCH || echo "Fallback to cron trigger"
