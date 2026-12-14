@@ -1,6 +1,6 @@
 """
-Autonomous Codeforces 2291A Optimization Agent
-Uses local Qwen model via Ollama. No API keys required.
+Autonomous Codeforces 2291A Local Qwen Optimizer
+Manual Dispatch Edition - No Auto-Spawning.
 """
 
 import os
@@ -14,9 +14,12 @@ import random
 import re
 import requests
 
-# 5 hours 15 minutes execution budget (leaves 25 min for commit/re-trigger)
+# 5 hours 15 minutes limit (leaves time for commit before GitHub's 6h timeout)
 MAX_RUNTIME_SECONDS = 5.25 * 3600
 START_TIME = time.time()
+
+WORKER_ID = os.getenv("WORKER_ID", f"worker-{random.randint(1000, 9999)}")
+random.seed(int(time.time()) ^ hash(WORKER_ID))
 
 BEST_CPP = "best_solution.cpp"
 BASELINE_CPP = "submit_v7.cpp"
@@ -28,7 +31,7 @@ OLLAMA_API = "http://127.0.0.1:11434/api/generate"
 MODEL_NAME = "qwen2.5-coder:1.5b"
 
 # ==============================================================================
-# 1. OFFICIAL SCORING & STRICT CONSTRAINT VALIDATOR
+# 1. OFFICIAL SCORER & CONSTRAINT VALIDATOR
 # ==============================================================================
 class Instance:
     def __init__(self, raw_text):
@@ -65,22 +68,22 @@ def evaluate_solution(inst: Instance, output_str: str) -> float:
             if u < 0 or u >= inst.N or pos[u] != -1: return 0.0
             pos[u] = p
 
-        # 1. Window checks
+        # 1. Position Windows
         for i in range(inst.N):
             if pos[i] + 1 < inst.L[i] or pos[i] + 1 > inst.R[i]: return 0.0
 
-        # 2. DAG checks
+        # 2. DAG Precedence
         for u, v in inst.edges:
             if pos[u] >= pos[v]: return 0.0
 
-        # 3. Cost check
+        # 3. Budget Limit
         cost = inst.L0 * sum(inst.pin) + sum(inst.pout[i] * inst.O[i] for i in range(inst.N))
         for a in range(inst.N):
             for b in range(inst.N):
                 if pos[a] < pos[b]: cost += inst.O[a] * inst.pin[b]
         if cost > inst.B: return 0.0
 
-        # 4. Objective formula
+        # 4. Points Formula
         G = sum(max(0.0, inst.S[tokens[k]][tokens[k+1]] - 30.0 * inst.R_mat[tokens[k]][tokens[k+1]]) for k in range(inst.N - 1))
         E = sum(inst.pout[i] * pos[i] for i in range(inst.N))
         U = 50.0 + 100.0 * (inst.N - 1)
@@ -89,7 +92,7 @@ def evaluate_solution(inst: Instance, output_str: str) -> float:
         return 0.0
 
 # ==============================================================================
-# 2. BENCHMARK GENERATION (Synthesizes all 4 Contest Archetypes)
+# 2. BENCHMARK SUITE (Covers all 4 Test Families)
 # ==============================================================================
 def load_or_generate_benchmarks(count=6):
     instances = []
@@ -121,7 +124,6 @@ def load_or_generate_benchmarks(count=6):
             for b in range(N):
                 if hpos[a] < hpos[b]: cost += O[a] * pin[b]
         
-        # Alternating budget constraint (tight vs loose)
         B = int(cost * (1.03 if i % 2 == 0 else 1.45))
 
         raw = [f"{N} {L0} {B}"]
@@ -134,7 +136,7 @@ def load_or_generate_benchmarks(count=6):
     return instances
 
 # ==============================================================================
-# 3. LOCAL OLLAMA REASONING CLIENT
+# 3. LOCAL OLLAMA CLIENT
 # ==============================================================================
 def query_qwen(prompt: str) -> str:
     payload = {
@@ -142,7 +144,7 @@ def query_qwen(prompt: str) -> str:
         "prompt": prompt,
         "stream": False,
         "options": {
-            "temperature": 0.65,
+            "temperature": random.uniform(0.5, 0.8),
             "top_p": 0.9,
             "num_predict": 350
         }
@@ -155,24 +157,20 @@ def query_qwen(prompt: str) -> str:
         print(f"[!] Ollama request failed: {e}")
     return ""
 
-# ==============================================================================
-# 4. CANDIDATE SYNTHESIS & BENCHMARKING
-# ==============================================================================
 def mutate_code(current_code: str, ai_output: str) -> str:
-    # Try parsing Cfg struct replacement
     match = re.search(r"struct\s+Cfg7\s*\{[\s\S]*?\};", ai_output)
     if match:
         return re.sub(r"struct\s+Cfg7\s*\{[\s\S]*?\};", match.group(0), current_code, count=1)
     
-    # Fallback: explore hyperparameter jitter
+    # Random parameter jitter
     lines = current_code.split("\n")
     for idx, l in enumerate(lines):
         if "double tMul" in l:
-            lines[idx] = f"    double tMul        = {round(random.uniform(0.7, 2.0), 3)};"
+            lines[idx] = f"    double tMul        = {round(random.uniform(0.7, 2.2), 3)};"
         elif "double gainBoost" in l:
-            lines[idx] = f"    double gainBoost   = {round(random.uniform(1.3, 2.5), 3)};"
+            lines[idx] = f"    double gainBoost   = {round(random.uniform(1.2, 2.6), 3)};"
         elif "double wbTight" in l:
-            lines[idx] = f"    double wbTight     = {round(random.uniform(250.0, 750.0), 1)};"
+            lines[idx] = f"    double wbTight     = {round(random.uniform(250.0, 800.0), 1)};"
     return "\n".join(lines)
 
 def run_benchmarks(binary_path: str, benchmarks: list) -> float:
@@ -186,12 +184,11 @@ def run_benchmarks(binary_path: str, benchmarks: list) -> float:
     return total / len(benchmarks)
 
 # ==============================================================================
-# 5. MAIN CONTINUOUS EVOLUTION ENGINE
+# 4. MAIN OPTIMIZATION LOOP
 # ==============================================================================
 def main():
-    print("[*] Starting Qwen Optimization Agent...")
+    print(f"[*] Starting Optimization Agent [Worker: {WORKER_ID}]...")
     
-    # Initialize workspace files
     if not os.path.exists(BEST_CPP):
         src = BASELINE_CPP if os.path.exists(BASELINE_CPP) else "submit_v7.cpp"
         with open(BEST_CPP, "w") as dst, open(src, "r") as s:
@@ -199,17 +196,16 @@ def main():
 
     if not os.path.exists(MEMORY_TXT):
         with open(MEMORY_TXT, "w") as f:
-            f.write("# Qwen Continuous Learning Log\n")
+            f.write("# Qwen Memory Log\n")
             f.write("Baseline: Version 7 scored 856.13 on judge.\n")
             f.write("Formula: Points = 100 * ((50 + G) / (50 + 100*(N-1))) * exp(-Cost/B) * exp(-0.002*E)\n")
 
     if not os.path.exists(HISTORY_CSV):
         with open(HISTORY_CSV, "w", newline="") as f:
-            csv.writer(f).writerow(["Elapsed_Min", "Candidate_Score", "Best_Score", "Result"])
+            csv.writer(f).writerow(["Elapsed_Min", "Candidate_Score", "Best_Score", "Worker", "Result"])
 
     benchmarks = load_or_generate_benchmarks(6)
 
-    # Initial baseline compile & score
     subprocess.run(["g++", "-O3", "-std=c++17", BEST_CPP, "-o", "./best_bin"], check=True)
     best_score = run_benchmarks("./best_bin", benchmarks)
     with open(SCORE_TXT, "w") as f: f.write(f"{best_score:.4f}")
@@ -219,12 +215,13 @@ def main():
     while time.time() - START_TIME < MAX_RUNTIME_SECONDS:
         iter_num += 1
         elapsed_min = (time.time() - START_TIME) / 60
-        print(f"\n--- Iter {iter_num:03d} | Elapsed: {elapsed_min:.1f}m / 315m | Best Score: {best_score:.4f} ---")
+        print(f"\n--- [{WORKER_ID}] Iter {iter_num:03d} | Elapsed: {elapsed_min:.1f}m / 315m | Best: {best_score:.4f} ---")
 
         with open(MEMORY_TXT, "r") as f: memory = f.read()
         with open(BEST_CPP, "r") as f: current_code = f.read()
 
         prompt = f"""You are an elite competitive programmer optimizing Codeforces 2291A.
+Worker ID: {WORKER_ID}
 Current Benchmark Score: {best_score:.4f}
 
 Memory & Previous Lessons:
@@ -233,24 +230,21 @@ Memory & Previous Lessons:
 Current Hyperparameter Configuration:
 {current_code[:900]}
 
-Task: Propose an updated `struct Cfg7 {{ ... }};` block to improve the score.
-Rules: Output ONLY the complete `struct Cfg7 {{ ... }};` replacement.
+Task: Propose an updated `struct Cfg7 {{ ... }};` block with improved parameters (temperature scale, gain boost, budget weight).
+Output ONLY the replacement `struct Cfg7 {{ ... }};` block.
 """
         ai_suggestion = query_qwen(prompt)
         candidate_code = mutate_code(current_code, ai_suggestion)
 
         with open("cand.cpp", "w") as f: f.write(candidate_code)
 
-        # Compile candidate
         comp = subprocess.run(["g++", "-O3", "-std=c++17", "cand.cpp", "-o", "./cand_bin"], capture_output=True, text=True)
         if comp.returncode != 0:
-            print("[!] Candidate failed compilation. Logging to memory.")
-            with open(MEMORY_TXT, "a") as f:
-                f.write(f"\nIter {iter_num}: Candidate compilation error. Reverted.")
+            print("[!] Candidate failed compilation. Reverting.")
             continue
 
         cand_score = run_benchmarks("./cand_bin", benchmarks)
-        print(f"[*] Candidate Benchmark Score: {cand_score:.4f} (Best: {best_score:.4f})")
+        print(f"[*] Candidate Score: {cand_score:.4f} (Current Best: {best_score:.4f})")
 
         res_str = "REJECTED"
         if cand_score > best_score:
@@ -260,15 +254,15 @@ Rules: Output ONLY the complete `struct Cfg7 {{ ... }};` replacement.
             with open(BEST_CPP, "w") as f: f.write(candidate_code)
             with open(SCORE_TXT, "w") as f: f.write(f"{best_score:.4f}")
             with open(MEMORY_TXT, "a") as f:
-                f.write(f"\nIter {iter_num}: Score improved to {best_score:.4f}. Parameters saved.")
+                f.write(f"\n[{WORKER_ID}] Iter {iter_num}: Score improved to {best_score:.4f}.")
 
         with open(HISTORY_CSV, "a", newline="") as f:
-            csv.writer(f).writerow([f"{elapsed_min:.1f}", f"{cand_score:.4f}", f"{best_score:.4f}", res_str])
+            csv.writer(f).writerow([f"{elapsed_min:.1f}", f"{cand_score:.4f}", f"{best_score:.4f}", WORKER_ID, res_str])
 
         if os.path.exists("cand.cpp"): os.remove("cand.cpp")
         if os.path.exists("./cand_bin"): os.remove("./cand_bin")
 
-    print("\n[+] 5 hours 15 minutes reached. Exiting cleanly for GitHub commit & re-trigger.")
+    print("\n[+] 5 hours 15 minutes reached. Exiting cleanly for GitHub commit.")
 
 if __name__ == "__main__":
     main()
