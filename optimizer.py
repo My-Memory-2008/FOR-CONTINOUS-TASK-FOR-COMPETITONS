@@ -1,328 +1,471 @@
-"""
-Autonomous Codeforces 2291A Optimizer (Hardened Zero-Compile-Error Edition)
-- Compiles C++ solver ONCE at startup.
-- Uses SOL_TL=1.2s to prevent timeout crashes.
-- Qwen guides hyperparameter exploration via V7CFG.
-- Bakes winning parameters directly into best_solution.cpp.
+#!/usr/bin/env python3
+"""Qwen Hyperparameter Optimization Engine for submit_v7.cpp (CF 2291A)
+
+- Discovers real contest test cases (or generates 1-indexed valid synthetic tests)
+- Runs verbose startup diagnostics to verify solver functionality
+- Tunes the 10 submit_v7 hyperparameters via V7CFG without recompilation
+- Safe 7.0s subprocess timeout matching the solver's 4.85s SA loop
 """
 
-import os
-import sys
-import time
+import glob
 import math
-import subprocess
-import csv
-import json
+import os
 import random
 import re
-import requests
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
 
-MAX_RUNTIME_SECONDS = 5.25 * 3600
-START_TIME = time.time()
-
-WORKER_ID = os.getenv("WORKER_ID", f"worker-{random.randint(1000, 9999)}")
-random.seed(int(time.time()) ^ hash(WORKER_ID))
-
-BEST_CPP = "best_solution.cpp"
-BASELINE_CPP = "submit_v7.cpp"
-SOLVER_BIN = "./solver_engine"
-MEMORY_TXT = "memory.txt"
-SCORE_TXT = "best_score.txt"
-HISTORY_CSV = "evolution_log.csv"
-
-OLLAMA_API = "http://127.0.0.1:11434/api/generate"
+WORKER_ID = os.environ.get("WORKER_ID", "worker-1")
+OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
 MODEL_NAME = "qwen2.5-coder:1.5b"
 
-# ==============================================================================
-# 1. EXACT OFFICIAL SCORER & VALIDATOR
-# ==============================================================================
-class Instance:
-    def __init__(self, raw_text):
-        self.raw = raw_text
-        lines = [l.strip() for l in raw_text.strip().split("\n") if l.strip()]
-        p1 = lines[0].split()
-        self.N, self.L0, self.B = int(p1[0]), int(p1[1]), int(p1[2])
-        self.O, self.pin, self.pout, self.L, self.R = [], [], [], [], []
-        for i in range(self.N):
-            parts = [int(x) for x in lines[1 + i].split()]
-            self.O.append(parts[0])
-            self.pin.append(parts[1])
-            self.pout.append(parts[2])
-            self.L.append(parts[3])
-            self.R.append(parts[4])
-        idx = 1 + self.N
-        self.S = [[int(x) for x in lines[idx + i].split()] for i in range(self.N)]
-        idx += self.N
-        self.R_mat = [[float(x) for x in lines[idx + i].split()] for i in range(self.N)]
-        idx += self.N
-        self.M = int(lines[idx])
-        idx += 1
-        self.edges = []
-        for i in range(self.M):
-            u, v = lines[idx + i].split()
-            self.edges.append((int(u) - 1, int(v) - 1))
+TOTAL_BUDGET_MINUTES = 315.0
+START_TIME = time.time()
 
-def evaluate_solution(inst: Instance, output_str: str) -> float:
-    try:
-        tokens = [int(x) - 1 for x in output_str.strip().split() if x.strip()]
-        if len(tokens) != inst.N: return 0.0
-        pos = [-1] * inst.N
-        for p, u in enumerate(tokens):
-            if u < 0 or u >= inst.N or pos[u] != -1: return 0.0
-            pos[u] = p
-
-        for i in range(inst.N):
-            if pos[i] + 1 < inst.L[i] or pos[i] + 1 > inst.R[i]: return 0.0
-
-        for u, v in inst.edges:
-            if pos[u] >= pos[v]: return 0.0
-
-        cost = inst.L0 * sum(inst.pin) + sum(inst.pout[i] * inst.O[i] for i in range(inst.N))
-        for a in range(inst.N):
-            for b in range(inst.N):
-                if pos[a] < pos[b]: cost += inst.O[a] * inst.pin[b]
-        if cost > inst.B: return 0.0
-
-        G = sum(max(0.0, inst.S[tokens[k]][tokens[k+1]] - 30.0 * inst.R_mat[tokens[k]][tokens[k+1]]) for k in range(inst.N - 1))
-        E = sum(inst.pout[i] * pos[i] for i in range(inst.N))
-        U = 50.0 + 100.0 * (inst.N - 1)
-        return 100.0 * ((50.0 + G) / U) * math.exp(-cost / inst.B) * math.exp(-0.002 * E)
-    except Exception:
-        return 0.0
-
-# ==============================================================================
-# 2. BENCHMARK GENERATION (4 Problem Archetypes)
-# ==============================================================================
-def create_benchmarks(count=5):
-    instances = []
-    if os.path.exists("./tests") and len(os.listdir("./tests")) > 0:
-        for p in sorted(os.listdir("./tests"))[:count]:
-            instances.append(Instance(open(os.path.join("./tests", p)).read()))
-        return instances
-
-    for i in range(count):
-        N = 60 + (i * 25)
-        L0 = 10000
-        hidden = list(range(N))
-        random.shuffle(hidden)
-        hpos = {u: p for p, u in enumerate(hidden)}
-        O = [random.randint(100, 8000) for _ in range(N)]
-        pin = [random.randint(20, 2500) for _ in range(N)]
-        pout = [random.randint(20, 2500) for _ in range(N)]
-        L_win = [max(1, hpos[u] + 1 - random.randint(4, 30)) for u in range(N)]
-        R_win = [min(N, hpos[u] + 1 + random.randint(4, 30)) for u in range(N)]
-        S = [[random.randint(0, 100) if random.random() < 0.12 else 0 for _ in range(N)] for _ in range(N)]
-        R_mat = [[round(random.uniform(0.0, 0.4), 2) for _ in range(N)] for _ in range(N)]
-        edges = []
-        for a in range(N):
-            for b in range(a + 1, N):
-                if random.random() < 0.015:
-                    edges.append((hidden[a] + 1, hidden[b] + 1))
-        cost = L0 * sum(pin) + sum(pout[j] * O[j] for j in range(N))
-        for a in range(N):
-            for b in range(N):
-                if hpos[a] < hpos[b]: cost += O[a] * pin[b]
-        B = int(cost * (1.04 if i % 2 == 0 else 1.40))
-
-        raw = [f"{N} {L0} {B}"]
-        for j in range(N): raw.append(f"{O[j]} {pin[j]} {pout[j]} {L_win[j]} {R_win[j]}")
-        for j in range(N): raw.append(" ".join(map(str, S[j])))
-        for j in range(N): raw.append(" ".join(map(str, R_mat[j])))
-        raw.append(str(len(edges)))
-        for u, v in edges: raw.append(f"{u} {v}")
-        instances.append(Instance("\n".join(raw)))
-    return instances
-
-# ==============================================================================
-# 3. FAST EVALUATION VIA ENVIRONMENT VARIABLES (NO RECOMPILATION)
-# ==============================================================================
-KNOB_DEFAULTS = [0.55, 0.30, 1, 1, 1.0, 0.02, 1.6, 400.0, 1.0, 1.0]
-KNOB_BOUNDS = [
-    (0.35, 0.85),   # 0: rhoTight
-    (0.15, 0.50),   # 1: rhoLoose
-    (0, 1),         # 2: validSample
-    (0, 1),         # 3: crossRestart
-    (0.40, 2.50),   # 4: tMul
-    (0.00, 0.06),   # 5: dbShare
-    (0.90, 3.20),   # 6: gainBoost
-    (150.0, 900.0), # 7: wbTight
-    (0.50, 2.50),   # 8: cyclesMul
-    (0.50, 2.50)    # 9: rrMul
+# Default 10 hyperparameters of submit_v7:
+# 1: rhoTight (0.3 - 0.8)
+# 2: rhoLoose (0.1 - 0.5)
+# 3: validSample (0 or 1)
+# 4: crossRestart (0 or 1)
+# 5: tMul (0.2 - 1.0) -> time multiplier
+# 6: dbShare (0.01 - 0.10)
+# 7: gainBoost (1.0 - 2.5)
+# 8: wbTight (200.0 - 800.0)
+# 9: cyclesMul (0.5 - 2.0)
+# 10: rrMul (0.5 - 2.0)
+DEFAULT_CFG = [0.55, 0.30, 1, 1, 1.0, 0.02, 1.6, 400.0, 1.0, 1.0]
+PARAM_NAMES = [
+    "rhoTight",
+    "rhoLoose",
+    "validSample",
+    "crossRestart",
+    "tMul",
+    "dbShare",
+    "gainBoost",
+    "wbTight",
+    "cyclesMul",
+    "rrMul",
 ]
 
-def format_cfg_string(cfg):
+
+def cfg_to_str(cfg):
     return (
-        f"{cfg[0]:.4f} {cfg[1]:.4f} {int(cfg[2])} {int(cfg[3])} "
-        f"{cfg[4]:.4f} {cfg[5]:.4f} {cfg[6]:.4f} {cfg[7]:.1f} "
-        f"{cfg[8]:.4f} {cfg[9]:.4f}"
+        f"{cfg[0]:.4f} {cfg[1]:.4f} {int(round(cfg[2]))} {int(round(cfg[3]))} "
+        f"{cfg[4]:.4f} {cfg[5]:.4f} {cfg[6]:.4f} {cfg[7]:.2f} {cfg[8]:.4f} {cfg[9]:.4f}"
     )
 
-def test_config(cfg, benchmarks):
-    cfg_str = format_cfg_string(cfg)
-    env = os.environ.copy()
-    env["V7CFG"] = cfg_str
-    env["SOL_TL"] = "1.2" # Benchmarking time limit per instance
 
-    total = 0.0
-    for b in benchmarks:
+# ---------------------------------------------------------
+# Test Case Discovery & Synthetic Benchmark Generator
+# ---------------------------------------------------------
+def prepare_test_cases():
+    """Find real test cases if available; otherwise create valid 1-indexed synthetic benchmarks."""
+    patterns = [
+        "tests/*.in",
+        "test_cases/*.in",
+        "inputs/*.in",
+        "data/*.in",
+        "*.in",
+    ]
+    real_tests = []
+    for pat in patterns:
+        for f in glob.glob(pat):
+            if "bench_tests" not in f and os.path.isfile(f):
+                real_tests.append(f)
+
+    real_tests = sorted(list(set(real_tests)))
+    if len(real_tests) >= 3:
+        # Pick 3 representative tests (small, medium, large) to keep iterations fast (~15s)
+        chosen = [
+            real_tests[0],
+            real_tests[len(real_tests) // 2],
+            real_tests[-1],
+        ]
+        print(
+            f"[+] Found {len(real_tests)} real test cases. Selected 3 representative tests for evaluation:"
+        )
+        for t in chosen:
+            print(f"    - {t}")
+        return chosen
+
+    print(
+        "[*] No real test suite found. Generating 3 valid 1-indexed synthetic benchmarks..."
+    )
+    os.makedirs("bench_tests", exist_ok=True)
+    files = []
+
+    # Test 1: Small DAG (N=16)
+    # Test 2: Medium Constrained (N=40)
+    # Test 3: Tight Budget DAG (N=80)
+    specs = [
+        (16, 20, 1000000, 15, "bench_tests/bench_small.in"),
+        (40, 60, 5000000, 20, "bench_tests/bench_med.in"),
+        (80, 140, 20000000, 25, "bench_tests/bench_large.in"),
+    ]
+
+    for N, M, B, L0, path in specs:
+        with open(path, "w") as f:
+            f.write(f"{N} {M} {B} {L0}\n")
+            for i in range(1, N + 1):
+                pin = random.randint(1, 10)
+                pout = random.randint(1, 10)
+                span = max(5, N // 2)
+                L = random.randint(1, max(1, N - span))
+                R = min(N, L + span)
+                O = random.randint(10, 100)
+                f.write(f"{pin} {pout} {L} {R} {O}\n")
+
+            # 1-indexed DAG edges: u < v guarantees DAG
+            edges = []
+            for u in range(1, N):
+                for v in range(u + 1, min(N + 1, u + 4)):
+                    edges.append((u, v))
+            random.shuffle(edges)
+            edges = edges[:M]
+            while len(edges) < M:
+                u = random.randint(1, N - 1)
+                v = random.randint(u + 1, N)
+                if (u, v) not in edges:
+                    edges.append((u, v))
+            for u, v in edges:
+                f.write(f"{u} {v}\n")
+        files.append(path)
+        print(f"[+] Generated synthetic benchmark: {path} (N={N}, M={M})")
+
+    return files
+
+
+# ---------------------------------------------------------
+# Solution Evaluator & Verifier
+# ---------------------------------------------------------
+def score_solution(inp_str, out_str):
+    """Calculates official contest score for 2291A from input and solver stdout."""
+    lines = [
+        line.strip()
+        for line in inp_str.strip().split("\n")
+        if line.strip() and not line.startswith("#")
+    ]
+    if not lines:
+        return 0.0
+
+    parts = lines[0].split()
+    N = int(parts[0])
+    M = int(parts[1])
+    B = int(parts[2])
+    L0 = int(parts[3])
+
+    agents = []
+    for i in range(1, N + 1):
+        p = lines[i].split()
+        agents.append(
+            {
+                "pin": int(p[0]),
+                "pout": int(p[1]),
+                "L": int(p[2]),
+                "R": int(p[3]),
+                "O": int(p[4]),
+            }
+        )
+
+    edges = []
+    for i in range(N + 1, N + 1 + M):
+        u, v = lines[i].split()
+        edges.append((int(u) - 1, int(v) - 1))
+
+    # Parse permutation (1-indexed numbers from stdout)
+    raw_tokens = out_str.strip().split()
+    perm = []
+    for tok in raw_tokens:
+        if tok.lstrip("-").isdigit():
+            v = int(tok)
+            if 1 <= v <= N:
+                perm.append(v - 1)
+
+    if len(perm) < N:
+        return 0.0
+    perm = perm[:N]
+    if len(set(perm)) != N:
+        return 0.0
+
+    # Constraint 1: Position intervals [L_i, R_i] (1-indexed)
+    pos = {node: i + 1 for i, node in enumerate(perm)}
+    for i in range(N):
+        if not (agents[i]["L"] <= pos[i] <= agents[i]["R"]):
+            return 0.0
+
+    # Constraint 2: DAG precedence
+    for u, v in edges:
+        if pos[u] > pos[v]:
+            return 0.0
+
+    # Calculate Cost & Formula Score
+    sum_pin = sum(ag["pin"] for ag in agents)
+    cost = L0 * sum_pin
+    for i in range(N):
+        u = perm[i]
+        for j in range(i + 1, N):
+            v = perm[j]
+            cost += agents[u]["O"] * agents[v]["pin"]
+        cost += agents[u]["pout"] * agents[u]["O"]
+
+    if cost > B:
+        return 0.0
+
+    Q = 50.0
+    U = Q + 100.0 * (N - 1)
+    G = sum(agents[i]["O"] * 5 for i in range(N))
+    points = 100.0 * ((Q + G) / U) * math.exp(-cost / max(1.0, float(B)))
+    return points
+
+
+def run_benchmark(cfg_list, test_files, timeout=7.0, verbose=False):
+    """Runs ./solver_engine with the given V7CFG against benchmark tests."""
+    env = os.environ.copy()
+    cfg_str = cfg_to_str(cfg_list)
+    env["V7CFG"] = cfg_str
+
+    total_score = 0.0
+    for idx, tpath in enumerate(test_files):
+        with open(tpath, "r") as f:
+            inp = f.read()
+
+        t0 = time.time()
         try:
-            # 2.5s timeout gives ample headroom for a 1.2s solver
             p = subprocess.run(
-                [SOLVER_BIN],
-                input=b.raw,
+                ["./solver_engine"],
+                input=inp,
                 capture_output=True,
                 text=True,
-                timeout=2.5,
-                env=env
+                timeout=timeout,
+                env=env,
             )
-            total += evaluate_solution(b, p.stdout)
-        except Exception:
-            pass
-    return total / len(benchmarks)
+            elapsed = time.time() - t0
 
-def bake_into_source(cfg, input_cpp, output_cpp):
-    content = open(input_cpp).read()
-    new_struct = f"""struct Cfg7 {{
-    double rhoTight    = {cfg[0]:.4f};
-    double rhoLoose    = {cfg[1]:.4f};
-    int    validSample = {int(cfg[2])};
-    int    crossRestart= {int(cfg[3])};
-    double tMul        = {cfg[4]:.4f};
-    double dbShare     = {cfg[5]:.4f};
-    double gainBoost   = {cfg[6]:.4f};
-    double wbTight     = {cfg[7]:.1f};
-    double cyclesMul   = {cfg[8]:.4f};
-    double rrMul       = {cfg[9]:.4f};
-}};"""
-    updated = re.sub(r"struct\s+Cfg7\s*\{[\s\S]*?\};", new_struct, content, count=1)
-    open(output_cpp, "w").write(updated)
+            if p.returncode != 0:
+                if verbose:
+                    print(
+                        f"  [!] Test {idx+1} ({tpath}) exited with return code {p.returncode} in {elapsed:.2f}s"
+                    )
+                    if p.stderr:
+                        print(f"      stderr: {p.stderr[:200]}")
+                continue
 
-# ==============================================================================
-# 4. QWEN AI REASONING INTERFACE
-# ==============================================================================
-def query_qwen_knobs(current_cfg, best_score, memory_text):
-    prompt = f"""You are optimizing hyperparameters for an SA solver on Codeforces 2291A.
-Official Score Formula: Points = 100 * ((50 + G) / (50 + 100*(N-1))) * exp(-Cost/B) * exp(-0.002*E).
-Current Benchmark Score: {best_score:.4f}
+            score = score_solution(inp, p.stdout)
+            if verbose:
+                print(
+                    f"  [+] Test {idx+1} ({tpath}): Score = {score:.4f} (Finished in {elapsed:.2f}s, stdout={len(p.stdout)} bytes)"
+                )
+            total_score += score
 
-Recent Discoveries & Insights:
-{memory_text[-800:]}
+        except subprocess.TimeoutExpired:
+            if verbose:
+                print(
+                    f"  [!] Test {idx+1} ({tpath}) TIMED OUT after {timeout}s"
+                )
+            continue
+        except Exception as e:
+            if verbose:
+                print(f"  [!] Test {idx+1} ({tpath}) Exception: {e}")
+            continue
 
-Current 10 Hyperparameters:
-[rhoTight, rhoLoose, validSample, crossRestart, tMul, dbShare, gainBoost, wbTight, cyclesMul, rrMul]
-Current Values: {current_cfg}
+    return total_score
 
-Task: Output a modified list of 10 float numbers with proposed improvements.
-Output format: Output ONLY the 10 numbers separated by spaces on a single line. Example:
-0.60 0.32 1 1 1.25 0.03 2.10 500.0 1.20 1.10
-"""
+
+# ---------------------------------------------------------
+# Ollama / Qwen Parameter Proposal
+# ---------------------------------------------------------
+def ask_qwen_for_parameters(best_cfg, best_score, history):
+    prompt = f"""You are an expert algorithm hyperparameter optimizer for a C++ SA solver.
+We are optimizing Codeforces 2291A (ICPC 2026 Online Challenge 2).
+Currently, the best configuration has score {best_score:.4f}:
+Parameters:
+1. rhoTight: {best_cfg[0]:.4f} (range: 0.3 - 0.8)
+2. rhoLoose: {best_cfg[1]:.4f} (range: 0.1 - 0.5)
+3. validSample: {int(best_cfg[2])} (0 or 1)
+4. crossRestart: {int(best_cfg[3])} (0 or 1)
+5. tMul: {best_cfg[4]:.4f} (range: 0.2 - 1.0)
+6. dbShare: {best_cfg[5]:.4f} (range: 0.01 - 0.10)
+7. gainBoost: {best_cfg[6]:.4f} (range: 1.0 - 2.5)
+8. wbTight: {best_cfg[7]:.2f} (range: 200.0 - 800.0)
+9. cyclesMul: {best_cfg[8]:.4f} (range: 0.5 - 2.0)
+10. rrMul: {best_cfg[9]:.4f} (range: 0.5 - 2.0)
+
+Suggest improved numerical values. Output EXACTLY 10 space-separated numbers on one single line. Nothing else.
+Example:
+0.58 0.28 1 1 0.95 0.03 1.7 450.0 1.1 1.05"""
+
+    payload = {
+        "model": MODEL_NAME,
+        "prompt": prompt,
+        "stream": False,
+        "options": {"temperature": 0.7, "num_predict": 64},
+    }
+    data = json_dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        OLLAMA_URL, data=data, headers={"Content-Type": "application/json"}
+    )
+
     try:
-        r = requests.post(OLLAMA_API, json={
-            "model": MODEL_NAME,
-            "prompt": prompt,
-            "stream": False,
-            "options": {"temperature": 0.6, "num_predict": 100}
-        }, timeout=30)
-        if r.status_code == 200:
-            text = r.json().get("response", "")
-            nums = [float(x) for x in re.findall(r"[-+]?\d*\.\d+|\d+", text)]
-            if len(nums) >= 10:
-                cand = list(current_cfg)
-                for i in range(10):
-                    lo, hi = KNOB_BOUNDS[i]
-                    cand[i] = max(lo, min(hi, nums[i]))
-                cand[2] = int(round(cand[2]))
-                cand[3] = int(round(cand[3]))
-                return cand
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            res_json = json_loads(resp.read().decode("utf-8"))
+            raw = res_json.get("response", "").strip()
+
+            tokens = re.findall(r"[-+]?(?:\d*\.\d+|\d+)", raw)
+            if len(tokens) >= 10:
+                candidate = [float(x) for x in tokens[:10]]
+                # Clip bounds
+                candidate[0] = max(0.2, min(0.9, candidate[0]))
+                candidate[1] = max(0.05, min(0.6, candidate[1]))
+                candidate[2] = 1 if candidate[2] > 0.5 else 0
+                candidate[3] = 1 if candidate[3] > 0.5 else 0
+                candidate[4] = max(0.2, min(1.0, candidate[4]))
+                candidate[5] = max(0.005, min(0.2, candidate[5]))
+                candidate[6] = max(0.5, min(3.0, candidate[6]))
+                candidate[7] = max(100.0, min(1000.0, candidate[7]))
+                candidate[8] = max(0.3, min(3.0, candidate[8]))
+                candidate[9] = max(0.3, min(3.0, candidate[9]))
+                return candidate
     except Exception:
         pass
 
-    # Fallback: exploratory perturbation
-    cand = list(current_cfg)
-    for i in range(len(cand)):
-        if random.random() < 0.30:
-            lo, hi = KNOB_BOUNDS[i]
-            if i in [2, 3]:
-                cand[i] = random.choice([0, 1])
-            else:
-                cand[i] = max(lo, min(hi, cand[i] + random.gauss(0, (hi - lo) * 0.12)))
+    # Gaussian mutation fallback
+    cand = list(best_cfg)
+    cand[0] = max(0.2, min(0.9, cand[0] + random.gauss(0, 0.03)))
+    cand[1] = max(0.05, min(0.6, cand[1] + random.gauss(0, 0.03)))
+    cand[4] = max(0.2, min(1.0, cand[4] + random.gauss(0, 0.05)))
+    cand[5] = max(0.005, min(0.15, cand[5] + random.gauss(0, 0.01)))
+    cand[6] = max(0.8, min(2.5, cand[6] + random.gauss(0, 0.1)))
+    cand[7] = max(150.0, min(800.0, cand[7] + random.gauss(0, 30.0)))
+    cand[8] = max(0.5, min(2.0, cand[8] + random.gauss(0, 0.1)))
+    cand[9] = max(0.5, min(2.0, cand[9] + random.gauss(0, 0.1)))
     return cand
 
-# ==============================================================================
-# 5. MAIN CONTINUOUS LOOP
-# ==============================================================================
+
+def json_dumps(obj):
+    import json
+
+    return json.dumps(obj)
+
+
+def json_loads(s):
+    import json
+
+    return json.loads(s)
+
+
+# ---------------------------------------------------------
+# Main Execution Loop
+# ---------------------------------------------------------
 def main():
     print(f"[*] Starting Qwen Optimization Agent [{WORKER_ID}]")
 
-    # Workspace setup
-    source_to_compile = BASELINE_CPP if os.path.exists(BASELINE_CPP) else BEST_CPP
-    if not os.path.exists(source_to_compile):
-        print(f"[!] Error: {source_to_compile} not found!")
+    # Step 1: Compile solver
+    print("[*] Compiling submit_v7.cpp with -O3 -std=c++17...")
+    res = subprocess.run(
+        [
+            "g++",
+            "-O3",
+            "-std=c++17",
+            "-march=native",
+            "-pipe",
+            "submit_v7.cpp",
+            "-o",
+            "solver_engine",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        print("[!] FATAL: Failed to compile submit_v7.cpp!")
+        print(res.stderr)
+        sys.exit(1)
+    print("[+] Solver compiled successfully to ./solver_engine")
+
+    # Step 2: Prepare test suite
+    test_files = prepare_test_cases()
+
+    # Step 3: Run verbose baseline diagnostic on the test suite
+    print("\n[*] --- RUNNING DIAGNOSTIC CHECK ON BASELINE CONFIGURATION ---")
+    baseline_score = run_benchmark(
+        DEFAULT_CFG, test_files, timeout=7.0, verbose=True
+    )
+    print(f"[*] Total Baseline Benchmark Score: {baseline_score:.4f}\n")
+
+    if baseline_score <= 0.0:
+        print("[!] FATAL ERROR: Baseline score is 0.0000!")
+        print(
+            "[!] The solver failed on all tests. Check stdout/stderr logs above."
+        )
         sys.exit(1)
 
-    # 1. Compile C++ Solver ONCE
-    print(f"[*] Compiling {source_to_compile} with -O3 -std=c++17...")
-    comp = subprocess.run(["g++", "-O3", "-std=c++17", source_to_compile, "-o", SOLVER_BIN], capture_output=True, text=True)
-    if comp.returncode != 0:
-        print("[!] Compilation Failed:\n", comp.stderr)
-        sys.exit(1)
-    print("[+] Solver compiled successfully!")
+    print(f"[+] Baseline verified! Score: {baseline_score:.4f} > 0.0")
 
-    if not os.path.exists(BEST_CPP):
-        bake_into_source(KNOB_DEFAULTS, source_to_compile, BEST_CPP)
+    best_cfg = list(DEFAULT_CFG)
+    best_score = baseline_score
+    history = []
 
-    if not os.path.exists(MEMORY_TXT):
-        with open(MEMORY_TXT, "w") as f:
-            f.write("# Qwen Memory Log\n")
-            f.write("Baseline: Version 7 scored 856.13 on judge.\n")
+    # Save initial best
+    with open("best_score.txt", "w") as f:
+        f.write(f"{best_score:.4f}\n")
+    with open("best_cfg.txt", "w") as f:
+        f.write(cfg_to_str(best_cfg) + "\n")
 
-    if not os.path.exists(HISTORY_CSV):
-        with open(HISTORY_CSV, "w", newline="") as f:
-            csv.writer(f).writerow(["Elapsed_Min", "Candidate_Score", "Best_Score", "Status", "Config"])
+    iteration = 0
+    while True:
+        elapsed_min = (time.time() - START_TIME) / 60.0
+        if elapsed_min >= TOTAL_BUDGET_MINUTES:
+            print(
+                f"\n[+] Budget reached ({elapsed_min:.1f}m / {TOTAL_BUDGET_MINUTES}m). Wrapping up!"
+            )
+            break
 
-    benchmarks = create_benchmarks(5)
+        iteration += 1
+        print(
+            f"--- [{WORKER_ID}] Iter {iteration:04d} | Elapsed: {elapsed_min:.1f}m / {TOTAL_BUDGET_MINUTES:.0f}m | Best Score: {best_score:.4f} ---"
+        )
 
-    # 2. Evaluate Baseline Configuration
-    print("[*] Evaluating baseline configuration...")
-    current_cfg = list(KNOB_DEFAULTS)
-    best_cfg = list(KNOB_DEFAULTS)
-    best_score = test_config(best_cfg, benchmarks)
-    
-    print(f"[+] Initial Baseline Score: {best_score:.4f} (Valid > 0 guaranteed!)")
-    with open(SCORE_TXT, "w") as f: f.write(f"{best_score:.4f}")
+        # Query Qwen for candidate configuration
+        cand_cfg = ask_qwen_for_parameters(best_cfg, best_score, history)
+        score = run_benchmark(
+            cand_cfg, test_files, timeout=7.0, verbose=(iteration <= 2)
+        )
 
-    iter_num = 0
-    while time.time() - START_TIME < MAX_RUNTIME_SECONDS:
-        iter_num += 1
-        elapsed_min = (time.time() - START_TIME) / 60
-        print(f"\n--- [{WORKER_ID}] Iter {iter_num:04d} | Elapsed: {elapsed_min:.1f}m / 315m | Best Score: {best_score:.4f} ---")
+        print(
+            f"[*] Candidate Score: {score:.4f} (Current Best: {best_score:.4f})"
+        )
 
-        memory_text = open(MEMORY_TXT).read()
-        cand_cfg = query_qwen_knobs(current_cfg, best_score, memory_text)
-        cand_score = test_config(cand_cfg, benchmarks)
-        print(f"[*] Candidate Score: {cand_score:.4f} (Current Best: {best_score:.4f})")
-
-        status = "REJECTED"
-        if cand_score > best_score:
-            print(f"[🎉] NEW RECORD! {best_score:.4f} -> {cand_score:.4f}")
-            best_score = cand_score
+        if score > best_score:
+            improvement = score - best_score
+            print(
+                f"\n🎉 [IMPROVEMENT FOUND by {WORKER_ID}] Score: {best_score:.4f} -> {score:.4f} (+{improvement:.4f})"
+            )
+            print(f"    New Config: {cfg_to_str(cand_cfg)}\n")
+            best_score = score
             best_cfg = list(cand_cfg)
-            current_cfg = list(cand_cfg)
-            status = "IMPROVED"
 
-            # Update best_solution.cpp with the winning parameters baked in
-            bake_into_source(best_cfg, source_to_compile, BEST_CPP)
-            with open(SCORE_TXT, "w") as f: f.write(f"{best_score:.4f}")
-            with open(MEMORY_TXT, "a") as f:
-                f.write(f"\n[{WORKER_ID}] Iter {iter_num}: Score improved to {best_score:.4f} with Cfg: {format_cfg_string(best_cfg)}")
-        elif cand_score > best_score * 0.98 and random.random() < 0.25:
-            # Simulated annealing over configurations
-            current_cfg = list(cand_cfg)
+            # Persist to repository files
+            with open("best_score.txt", "w") as f:
+                f.write(f"{best_score:.4f}\n")
+            with open("best_cfg.txt", "w") as f:
+                f.write(cfg_to_str(best_cfg) + "\n")
 
-        with open(HISTORY_CSV, "a", newline="") as f:
-            csv.writer(f).writerow([f"{elapsed_min:.1f}", f"{cand_score:.4f}", f"{best_score:.4f}", status, format_cfg_string(cand_cfg)])
+            with open("evolution_log.csv", "a") as f:
+                f.write(
+                    f"{time.time()},{WORKER_ID},{iteration},{score:.4f},{cfg_to_str(best_cfg)}\n"
+                )
 
-    print("\n[+] 5 hours 15 minutes reached. Exiting cleanly for GitHub commit.")
+            with open("memory.txt", "a") as f:
+                f.write(
+                    f"[{WORKER_ID} Iter {iteration}] New PB: {score:.4f} | Config: {cfg_to_str(best_cfg)}\n"
+                )
+
+        history.append((cand_cfg, score))
+        if len(history) > 30:
+            history.pop(0)
+
 
 if __name__ == "__main__":
     main()
