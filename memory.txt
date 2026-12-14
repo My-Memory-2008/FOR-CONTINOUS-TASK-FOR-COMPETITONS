@@ -1,0 +1,12 @@
+# Qwen Continuous Optimization Knowledge Base
+Baseline Score: 856.13 (achieved with submit_v7)
+Objective Math: Points = 100 * ((50 + G) / (50 + 100*(N-1))) * exp(-Cost/B) * exp(-0.002*E)
+
+Testset Characteristics:
+1. High-Score Tests (#1, #24): Score 45-47 points. Budget B is loose. Gain G drives score.
+2. Low-Score Tests (#12, #13, #22, #25): Score 25-28 points. Budget B is tightly constrained (Cost ≈ B).
+3. The exp(-Cost/B) factor caps at e^(-1.0) ≈ 0.368 on tight tests.
+
+Key Invariant:
+- Shifting node u from 'from' to 'to' shifts all intermediate nodes by 1.
+- Their [L_v, R_v] windows must be preserved strictly.
