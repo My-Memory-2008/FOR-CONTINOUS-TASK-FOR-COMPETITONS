@@ -77,3 +77,14 @@ jobs:
           SCORE=$(cat best_score.txt 2>/dev/null || echo "Update")
           git commit -m "Worker [${{ inputs.worker_id }}]: Best Score $SCORE [skip ci]" || exit 0
           git push origin $BRANCH
+
+
+
+      - name: Execute Scheduler to Trigger Restart Loop
+        if: always()
+        env:
+          # Provide the GitHub token so scheduler.py can trigger restart.yml via the 'gh' CLI
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          echo "Starting scheduler.py to pause for 2 minutes and trigger restart.yml..."
+          python scheduler-interact.py
