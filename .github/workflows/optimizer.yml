@@ -1,0 +1,79 @@
+name: Manual Qwen Optimization Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      worker_id:
+        description: 'Worker ID / Strategy Tag (e.g. worker-1, smith-focus, temperature-tune)'
+        required: false
+        default: 'worker-1'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  run-optimization:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340 # 5h 40m hard limit
+
+    steps:
+      - name: Checkout Codebase
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python Environment
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install System Tools & C++ Compiler
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y g++ build-essential curl
+
+      - name: Install Python Dependencies
+        run: |
+          pip install requests
+
+      - name: Install & Start Ollama
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          ollama serve &
+          echo "Waiting for Ollama to start..."
+          until curl -s http://127.0.0.1:11434 > /dev/null; do
+            sleep 1
+          done
+          echo "Ollama is ready!"
+
+      - name: Pull Local Qwen Coder Model
+        run: |
+          echo "Downloading Qwen2.5-Coder 1.5B..."
+          ollama pull qwen2.5-coder:1.5b
+          echo "Model downloaded successfully!"
+
+      - name: Run 5.25-Hour Optimization Loop
+        env:
+          WORKER_ID: ${{ inputs.worker_id }}
+        run: |
+          python optimizer.py
+
+      - name: Commit and Save Best Solution & Memory
+        if: always()
+        run: |
+          git config --global user.name "Qwen Optimization Agent"
+          git config --global user.email "actions@github.com"
+
+          BRANCH=${GITHUB_REF##*/}
+
+          # Safe rebase to prevent conflicts if multiple workers commit
+          git stash --include-untracked || true
+          git pull --rebase origin $BRANCH || true
+          git stash pop || true
+
+          git add best_solution.cpp memory.txt best_score.txt evolution_log.csv
+
+          SCORE=$(cat best_score.txt 2>/dev/null || echo "Update")
+          git commit -m "Worker [${{ inputs.worker_id }}]: Best Score $SCORE [skip ci]" || exit 0
+          git push origin $BRANCH
