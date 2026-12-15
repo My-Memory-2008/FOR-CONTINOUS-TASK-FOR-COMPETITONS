@@ -955,13 +955,13 @@
 
 
 
-
 #!/usr/bin/env python3
 """
 Qwen Hyperparameter Optimization Engine for submit_v7.cpp (CF 2291A)
-- Generates realistic multi-chain parallel DAGs with rich combinatorial search space (>10^9 valid permutations)
-- Full visibility into Qwen parameter proposals and cost changes
-- Continuous self-tuning without recompilation via V7CFG
+- Ground-truth guaranteed feasible benchmark generation (Score > 0 guaranteed)
+- Multi-chain parallel DAGs with rich combinatorial search space
+- Automatic C++ solver inspection for V7CFG parameter parsing
+- Continuous tuning via V7CFG environment variable
 """
 
 import os
@@ -989,7 +989,7 @@ START_TIME = time.time()
 # 2: rhoLoose (0.1 - 0.5)
 # 3: validSample (0 or 1)
 # 4: crossRestart (0 or 1)
-# 5: tMul (0.2 - 1.0)
+# 5: tMul (0.3 - 1.0)
 # 6: dbShare (0.01 - 0.10)
 # 7: gainBoost (1.0 - 2.5)
 # 8: wbTight (200.0 - 800.0)
@@ -1002,45 +1002,64 @@ def cfg_to_str(cfg):
     return f"{cfg[0]:.4f} {cfg[1]:.4f} {int(round(cfg[2]))} {int(round(cfg[3]))} {cfg[4]:.4f} {cfg[5]:.4f} {cfg[6]:.4f} {cfg[7]:.2f} {cfg[8]:.4f} {cfg[9]:.4f}"
 
 # ---------------------------------------------------------
-# Realistic Multi-Chain Benchmark Generator
+# Inspect submit_v7.cpp Parameter Parsing
 # ---------------------------------------------------------
-def generate_multichain_benchmark(N, num_chains, L0, filename):
+def inspect_solver_internals():
+    print("[*] Inspecting submit_v7.cpp for V7CFG parameter bindings...")
+    try:
+        with open("submit_v7.cpp", "r", errors="ignore") as f:
+            lines = f.readlines()
+        for idx, line in enumerate(lines):
+            if "V7CFG" in line or "getenv" in line:
+                for k in range(max(0, idx - 1), min(len(lines), idx + 6)):
+                    print(f"    [C++ L{k+1}] {lines[k].strip()}")
+                break
+    except Exception as e:
+        print(f"    [!] Inspection note: {e}")
+
+# ---------------------------------------------------------
+# Ground-Truth Guaranteed Feasible Benchmark Generator
+# ---------------------------------------------------------
+def generate_ground_truth_benchmark(N, num_chains, L0, filename):
     """
-    Creates a benchmark with multiple independent parallel DAG chains.
-    Interleaving these chains creates billions of valid topological permutations
-    with drastically different costs, giving SA a rich landscape to optimize.
+    Constructs a guaranteed-feasible benchmark:
+    1. Ground truth permutation is pi* = [1, 2, ..., N].
+    2. Intervals [L_i, R_i] explicitly contain position i, so pi* is 100% valid.
+    3. Edges connect nodes within independent parallel chains where u < v.
+    4. Budget B is set above pi*'s cost so pi* is comfortably within budget.
+    5. SA can interleave parallel chains to discover lower costs and higher scores.
     """
+    slack = max(4, N // 4)
     agents = []
     for i in range(1, N + 1):
-        pin = random.randint(1, 40)
-        pout = random.randint(1, 40)
-        O = random.randint(10, 100)
-        # Give wide position windows (at least 60% of sequence) so nodes have freedom to move
-        span = int(N * 0.65)
-        L = max(1, random.randint(1, max(1, N - span)))
-        R = min(N, L + span)
+        pin = random.randint(2, 25)
+        pout = random.randint(2, 25)
+        O = random.randint(15, 80)
+        # Position i is guaranteed to lie in [L, R]
+        L = max(1, i - random.randint(1, slack))
+        R = min(N, i + random.randint(1, slack))
         agents.append({"id": i, "pin": pin, "pout": pout, "L": L, "R": R, "O": O})
 
-    # Divide agents into parallel chains
-    chain_size = N // num_chains
+    # Divide into independent parallel chains
     edges = []
     for c in range(num_chains):
-        chain_nodes = list(range(c * chain_size + 1, (c + 1) * chain_size + 1))
-        # Add precedence within this chain only
+        chain_nodes = [node for node in range(1, N + 1) if node % num_chains == c]
         for k in range(len(chain_nodes) - 1):
-            if random.random() < 0.85:
-                edges.append((chain_nodes[k], chain_nodes[k + 1]))
-    
-    # Estimate baseline cost
+            u = chain_nodes[k]
+            v = chain_nodes[k + 1]
+            if u < v:
+                edges.append((u, v))
+
+    # Compute ground truth permutation cost
     sum_pin = sum(ag["pin"] for ag in agents)
-    est_cost = L0 * sum_pin
+    gt_cost = L0 * sum_pin
     for i in range(N):
         for j in range(i + 1, N):
-            est_cost += agents[i]["O"] * agents[j]["pin"] // 2
-        est_cost += agents[i]["pout"] * agents[i]["O"]
+            gt_cost += agents[i]["O"] * agents[j]["pin"]
+        gt_cost += agents[i]["pout"] * agents[i]["O"]
 
-    # Generous budget so solutions are judged on score optimization, not rejected
-    B = int(est_cost * 2.8) + 500000
+    # Budget has generous margin above ground truth
+    B = int(gt_cost * 1.6) + 100000
 
     with open(filename, "w") as f:
         f.write(f"{N} {len(edges)} {B} {L0}\n")
@@ -1054,9 +1073,9 @@ def generate_multichain_benchmark(N, num_chains, L0, filename):
 def prepare_test_suite():
     os.makedirs("bench_tests", exist_ok=True)
     files = [
-        generate_multichain_benchmark(N=24, num_chains=4, L0=10, filename="bench_tests/bench_small.in"),
-        generate_multichain_benchmark(N=48, num_chains=6, L0=15, filename="bench_tests/bench_med.in"),
-        generate_multichain_benchmark(N=80, num_chains=8, L0=20, filename="bench_tests/bench_large.in")
+        generate_ground_truth_benchmark(N=24, num_chains=4, L0=10, filename="bench_tests/bench_small.in"),
+        generate_ground_truth_benchmark(N=48, num_chains=6, L0=15, filename="bench_tests/bench_med.in"),
+        generate_ground_truth_benchmark(N=80, num_chains=8, L0=20, filename="bench_tests/bench_large.in")
     ]
     return files
 
@@ -1097,15 +1116,15 @@ def score_solution(inp_str, out_str):
         
     pos = {node: i + 1 for i, node in enumerate(perm)}
     
-    # Position intervals
+    # Check position intervals
     for i in range(N):
         if not (agents[i]["L"] <= pos[i] <= agents[i]["R"]):
             return 0.0, 0, f"Agent {i+1} pos {pos[i]} outside [{agents[i]['L']}, {agents[i]['R']}]"
             
-    # DAG violations (E)
+    # Soft DAG penalty (E)
     E = sum(1 for u, v in edges if pos[u] > pos[v])
             
-    # Cost
+    # Calculate Cost
     sum_pin = sum(ag["pin"] for ag in agents)
     cost = L0 * sum_pin
     for i in range(N):
@@ -1230,7 +1249,7 @@ Example:
     except Exception:
         pass
         
-    # Exploratory mutation fallback
+    # Mutation fallback
     c = list(best_cfg)
     c[0] = max(0.2, min(0.9, c[0] + random.uniform(-0.08, 0.08)))
     c[1] = max(0.05, min(0.6, c[1] + random.uniform(-0.06, 0.06)))
@@ -1259,7 +1278,9 @@ def main():
         sys.exit(1)
     print("[+] Solver compiled successfully to ./solver_engine")
 
-    print("[*] Generating 3 multi-chain parallel benchmarks with rich search landscapes...")
+    inspect_solver_internals()
+
+    print("[*] Generating 3 mathematically guaranteed FEASIBLE multi-chain benchmarks...")
     test_files = prepare_test_suite()
     print("[+] Benchmarks ready: 4-chain, 6-chain, and 8-chain DAG topologies.")
 
