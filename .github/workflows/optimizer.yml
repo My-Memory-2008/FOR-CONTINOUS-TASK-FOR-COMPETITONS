@@ -1,3 +1,109 @@
+# name: Manual Qwen Optimization Worker
+
+# on:
+#   workflow_dispatch:
+#     inputs:
+#       worker_id:
+#         description: 'Worker ID / Strategy Tag (e.g. worker-1, smith-focus, temperature-tune)'
+#         required: false
+#         default: 'worker-1'
+#         type: string
+
+# permissions:
+#   contents: write
+
+# jobs:
+#   run-optimization:
+#     runs-on: ubuntu-latest
+#     timeout-minutes: 340 # 5h 40m hard limit
+
+#     steps:
+#       - name: Checkout Codebase
+#         uses: actions/checkout@v4
+#         with:
+#           fetch-depth: 0
+
+#       - name: Setup Python Environment
+#         uses: actions/setup-python@v5
+#         with:
+#           python-version: '3.10'
+
+#       - name: Install System Tools & C++ Compiler
+#         run: |
+#           sudo apt-get update -y
+#           sudo apt-get install -y g++ build-essential curl
+
+#       - name: Install Python Dependencies
+#         run: |
+#           pip install requests
+
+#       - name: Install & Start Ollama
+#         run: |
+#           curl -fsSL https://ollama.com/install.sh | sh
+#           ollama serve &
+#           echo "Waiting for Ollama to start..."
+#           until curl -s http://127.0.0.1:11434 > /dev/null; do
+#             sleep 1
+#           done
+#           echo "Ollama is ready!"
+
+#       - name: Pull Local Qwen Coder Model
+#         run: |
+#           echo "Downloading Qwen2.5-Coder 1.5B..."
+#           ollama pull qwen2.5-coder:1.5b
+#           echo "Model downloaded successfully!"
+
+#       - name: Run 5.25-Hour Optimization Loop
+#         env:
+#           WORKER_ID: ${{ inputs.worker_id }}
+#         run: |
+#           python optimizer.py
+
+#       - name: Commit and Save Best Solution & Memory
+#         if: always()
+#         run: |
+#           git config --global user.name "Qwen Optimization Agent"
+#           git config --global user.email "actions@github.com"
+
+#           BRANCH=${GITHUB_REF##*/}
+
+#           # Safe rebase to prevent conflicts if multiple workers commit
+#           git stash --include-untracked || true
+#           git pull --rebase origin $BRANCH || true
+#           git stash pop || true
+
+#           git add best_solution.cpp memory.txt best_score.txt evolution_log.csv
+
+#           SCORE=$(cat best_score.txt 2>/dev/null || echo "Update")
+#           git commit -m "Worker [${{ inputs.worker_id }}]: Best Score $SCORE [skip ci]" || exit 0
+#           git push origin $BRANCH
+
+
+
+#       - name: Execute Scheduler to Trigger Restart Loop
+#         if: always()
+#         env:
+#           # Provide the GitHub token so scheduler.py can trigger restart.yml via the 'gh' CLI
+#           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+#         run: |
+#           echo "Starting scheduler.py to pause for 2 minutes and trigger restart.yml..."
+#           python scheduler.py
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 name: Manual Qwen Optimization Worker
 
 on:
@@ -15,7 +121,7 @@ permissions:
 jobs:
   run-optimization:
     runs-on: ubuntu-latest
-    timeout-minutes: 340 # 5h 40m hard limit
+    timeout-minutes: 340
 
     steps:
       - name: Checkout Codebase
@@ -34,8 +140,13 @@ jobs:
           sudo apt-get install -y g++ build-essential curl
 
       - name: Install Python Dependencies
+        run: pip install requests
+
+      # ---- MUST happen BEFORE optimizer.py runs ----
+      - name: Configure Git Identity
         run: |
-          pip install requests
+          git config --global user.name "Qwen Agent ${{ inputs.worker_id }}"
+          git config --global user.email "agent-${{ inputs.worker_id }}@users.noreply.github.com"
 
       - name: Install & Start Ollama
         run: |
@@ -56,35 +167,54 @@ jobs:
       - name: Run 5.25-Hour Optimization Loop
         env:
           WORKER_ID: ${{ inputs.worker_id }}
-        run: |
-          python optimizer.py
+        run: python optimizer.py
 
-      - name: Commit and Save Best Solution & Memory
+      # ---- Safety net: catches anything optimizer.py left uncommitted ----
+      - name: Final Commit and Push (Safety Net)
         if: always()
         run: |
-          git config --global user.name "Qwen Optimization Agent"
-          git config --global user.email "actions@github.com"
-
+          set +e
           BRANCH=${GITHUB_REF##*/}
 
-          # Safe rebase to prevent conflicts if multiple workers commit
-          git stash --include-untracked || true
-          git pull --rebase origin $BRANCH || true
-          git stash pop || true
+          # Ensure build artifacts are ignored (only first time will add)
+          touch .gitignore
+          for pat in solver_engine solver_runtime.cpp bench_tests/; do
+            grep -qxF "$pat" .gitignore || echo "$pat" >> .gitignore
+          done
 
-          git add best_solution.cpp memory.txt best_score.txt evolution_log.csv
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
 
-          SCORE=$(cat best_score.txt 2>/dev/null || echo "Update")
-          git commit -m "Worker [${{ inputs.worker_id }}]: Best Score $SCORE [skip ci]" || exit 0
-          git push origin $BRANCH
+          git commit -m "Worker [${{ inputs.worker_id }}]: final state [skip ci]" || {
+            echo "Commit failed."
+            exit 0
+          }
 
-
+          for attempt in 1 2 3 4 5; do
+            echo "Push attempt $attempt..."
+            if git push origin $BRANCH; then
+              echo "Push succeeded."
+              exit 0
+            fi
+            echo "Push failed. Fetching and rebasing..."
+            git fetch origin $BRANCH
+            if git rebase origin/$BRANCH; then
+              sleep $((RANDOM % 2 + 1))
+            else
+              echo "Rebase conflict. Aborting rebase and skipping."
+              git rebase --abort 2>/dev/null
+              exit 0
+            fi
+          done
+          echo "Final push failed after 5 attempts (data preserved in artifacts)."
 
       - name: Execute Scheduler to Trigger Restart Loop
         if: always()
         env:
-          # Provide the GitHub token so scheduler.py can trigger restart.yml via the 'gh' CLI
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
         run: |
-          echo "Starting scheduler.py to pause for 2 minutes and trigger restart.yml..."
+          echo "Starting scheduler.py..."
           python scheduler.py
