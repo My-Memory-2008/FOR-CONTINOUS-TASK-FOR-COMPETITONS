@@ -1,0 +1,136 @@
+name: Test engine.cpp
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine_time:
+        description: "ENGINE_TIME seconds per test (0.5..4.2)"
+        default: "1.0"
+        type: string
+      test_dir:
+        description: "Folder of .in files"
+        default: "tests"
+        type: string
+  push:
+    paths:
+      - "engine.cpp"
+      - "tests/**"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compile engine.cpp
+        run: |
+          set -e
+          g++ -O3 -std=c++17 -march=x86-64-v3 -Wall -Wextra -fsyntax-only engine.cpp
+          g++ -O3 -std=c++17 -march=x86-64-v3 engine.cpp -o solver_engine
+          echo "compile: OK"
+
+      - name: Score every *.in
+        env:
+          ENGINE_TIME: ${{ inputs.engine_time || '1.0' }}
+          TEST_DIR: ${{ inputs.test_dir || 'tests' }}
+          V7CFG: "0.55 0.30 1 1 1.0 0.02 1.6 400.0 1.0 1.0"
+        run: |
+          set -e
+          python3 - <<'PY'
+          import glob, os, subprocess, sys, math
+
+          TEST_DIR = os.environ.get("TEST_DIR", "tests")
+          files = sorted(glob.glob(os.path.join(TEST_DIR, "*.in")))
+          if not files:
+              print(f"No .in files under {TEST_DIR!r} — nothing to score.")
+              sys.exit(0)
+
+          def parse_in(text):
+              toks = text.split()
+              p = 0
+              N  = int(toks[p]); p += 1
+              L0 = int(toks[p]); p += 1
+              B  = float(toks[p]); p += 1
+              Q, O, pin, pout = [], [], [], []
+              for _ in range(N):
+                  Q.append(int(toks[p]));    p += 1
+                  O.append(int(toks[p]));    p += 1
+                  pin.append(float(toks[p])); p += 1
+                  pout.append(float(toks[p])); p += 1
+              S = [[0.0]*N for _ in range(N)]
+              for i in range(N):
+                  for j in range(N):
+                      S[i][j] = float(toks[p]); p += 1
+              R = [[0.0]*N for _ in range(N)]
+              for i in range(N):
+                  for j in range(N):
+                      R[i][j] = float(toks[p]); p += 1
+              M = int(toks[p]); p += 1
+              edges = []
+              for _ in range(M):
+                  u = int(toks[p]); p += 1
+                  v = int(toks[p]); p += 1
+                  edges.append((u-1, v-1))
+              winL, winR = [], []
+              for _ in range(N):
+                  winL.append(int(toks[p])-1); p += 1
+                  winR.append(int(toks[p])-1); p += 1
+              return dict(N=N, L0=L0, B=B, Q=Q, O=O, pin=pin, pout=pout,
+                          S=S, R=R, edges=edges, winL=winL, winR=winR)
+
+          def score(inst, out):
+              N = inst["N"]
+              by_tok = out.split()
+              if len(by_tok) != N:
+                  return 0.0, f"wrong initial-count ({len(by_tok)} != {N})"
+              try:
+                  perm = [int(t)-1 for t in by_tok]
+              except ValueError:
+                  return 0.0, "non-integer token"
+              if sorted(perm) != list(range(N)):
+                  return 0.0, "not a permutation of 1..N"
+              pos = {v: i for i, v in enumerate(perm)}
+              for u, v in inst["edges"]:
+                  if pos[u] >= pos[v]:
+                      return 0.0, "precedence violated"
+              for i, v in enumerate(perm):
+                  if i < inst["winL"][v] or i > inst["winR"][v]:
+                      return 0.0, "window violated"
+              cost = 0.0
+              T = inst["L0"]
+              for v in perm:
+                  cost += inst["pin"][v]*T + inst["pout"][v]*inst["O"][v]
+                  T += inst["O"][v]
+              if cost > inst["B"]:
+                  return 0.0, f"budget exceeded (cost={cost:.1f} > B={inst['B']:.1f})"
+              G = 0.0; E = 0.0
+              for k in range(N-1):
+                  G += inst["S"][perm[k]][perm[k+1]]
+                  E += inst["R"][perm[k]][perm[k+1]]
+              Qsum = sum(inst["Q"][v] for v in perm)
+              U = Qsum + 100*(N-1)
+              qual = 1.0 if U == 0 else (Qsum + G)/U
+              pts = 100.0 * qual * math.exp(-cost/inst["B"]) * math.exp(-0.002*E)
+              return pts, f"cost={cost:.0f}/{inst['B']:.0f} G={G:.1f} E={E:.3f}"
+
+          total = 0.0
+          for f in files:
+              with open(f) as fh:
+                  inst = parse_in(fh.read())
+              try:
+                  r = subprocess.run(["./solver_engine"], input=open(f).read(),
+                                     capture_output=True, text=True, timeout=30)
+              except subprocess.TimeoutExpired:
+                  print(f"{f}: TIMEOUT"); continue
+              pts, why = score(inst, r.stdout)
+              total += pts
+              print(f"{f:40s}  {pts:8.4f}  ({why})")
+          print("-"*72)
+          print(f"TOTAL  {total:8.4f}  over {len(files)} tests  "
+                f"(mean {total/len(files):.4f})")
+          PY
