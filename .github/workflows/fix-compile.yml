@@ -1,0 +1,65 @@
+name: Fix hasR collision and verify build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Apply identifier renames to engine.cpp
+        run: |
+          set -e
+          # 1) hasSM -> hasSMat  (safe, only appears in parse/print)
+
+          sed -i -E 's/\bhasSM\b/hasSMat/g' engine.cpp
+
+          # 2) function hasR(...) -> reachable(...)
+          sed -i -E 's/\bhasR[[:space:]]*\(/reachable(/g' engine.cpp
+
+          # 3) remaining bool hasR -> hasRMat
+          sed -i -E 's/\bhasR\b/hasRMat/g' engine.cpp
+
+          echo "=== survivors ==="
+          grep -nE '\b(hasR|hasRMat|reachable|hasSMat|hasSM)\b' engine.cpp || true
+
+      - name: Compile (fast-fail)
+        run: |
+          set -e
+          g++ -O3 -std=c++17 -march=x86-64-v3 -Wall -Wextra -fsyntax-only engine.cpp
+          g++ -O3 -std=c++17 -march=x86-64-v3 engine.cpp -o solver_engine
+          echo "engine.cpp built OK"
+
+      - name: Smoke-test on examples (if present)
+        run: |
+          set -e
+          for ex in example1.in example2.in tests/example1.in tests/example2.in; do
+            if [ -f "$ex" ]; then
+              echo "--- $ex ---"
+              V7CFG="0.55 0.30 1 1 1.0 0.02 1.6 400.0 1.0 1.0" \
+              ENGINE_TIME=1.0 timeout 20 ./solver_engine < "$ex" > out.txt || true
+              head -c 300 out.txt; echo
+            fi
+          done
+
+      - name: Commit fixed engine.cpp
+        run: |
+          set -e
+          git config user.name "cf2291-fixer"
+          git config user.email "fixer@users.noreply.github.com"
+          git add engine.cpp
+          if git diff --cached --quiet; then
+            echo "No changes — already fixed"
+          else
+            git commit -m "fix(engine): rename hasR collision -> reachable()/hasRMat"
+            git push
+          fi
