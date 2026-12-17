@@ -1,0 +1,126 @@
+name: Verify examples
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "engine.cpp"
+      - "config.h"
+      - "tests/**"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          set -e
+          g++ -O3 -std=c++17 -march=x86-64-v3 engine.cpp -o solver_engine
+          echo "build OK"
+
+      - name: Score tests/
+        env:
+          V7CFG: "0.55 0.30 1 1 1.0 0.02 1.6 400.0 1.0 1.0"
+          ENGINE_TIME: "1.0"
+        run: |
+          set -e
+          python3 - <<'PY'
+          import glob, math, os, subprocess, sys
+
+          def parse_in(text):
+              t = text.split(); p = 0
+              N = int(t[p]); p += 1
+              L0 = float(t[p]); p += 1
+              B = float(t[p]); p += 1
+              Q, O, pin, pout = [], [], [], []
+              for _ in range(N):
+                  Q.append(float(t[p])); p += 1
+                  O.append(float(t[p])); p += 1
+                  pin.append(float(t[p])); p += 1
+                  pout.append(float(t[p])); p += 1
+              S = [[0.0]*N for _ in range(N)]
+              for i in range(N):
+                  for j in range(N):
+                      S[i][j] = float(t[p]); p += 1
+              R = [[0.0]*N for _ in range(N)]
+              for i in range(N):
+                  for j in range(N):
+                      R[i][j] = float(t[p]); p += 1
+              M = int(t[p]); p += 1
+              edges = []
+              for _ in range(M):
+                  u = int(t[p]) - 1; p += 1
+                  v = int(t[p]) - 1; p += 1
+                  edges.append((u, v))
+              wl, wr = [], []
+              for _ in range(N):
+                  wl.append(int(t[p]) - 1); p += 1
+                  wr.append(int(t[p]) - 1); p += 1
+              return dict(N=N, L0=L0, B=B, Q=Q, O=O, pin=pin, pout=pout,
+                          S=S, R=R, edges=edges, wl=wl, wr=wr)
+
+          def score(inst, out):
+              N = inst["N"]
+              toks = out.split()
+              if len(toks) != N:
+                  return 0.0, f"count {len(toks)} != {N}"
+              try:
+                  perm = [int(x) - 1 for x in toks]
+              except ValueError:
+                  return 0.0, "non-integer"
+              if sorted(perm) != list(range(N)):
+                  return 0.0, "not a permutation"
+              pos = {v: i for i, v in enumerate(perm)}
+              for u, v in inst["edges"]:
+                  if pos[u] >= pos[v]:
+                      return 0.0, f"precedence {u+1}->{v+1} violated"
+              for i, v in enumerate(perm):
+                  if i < inst["wl"][v] or i > inst["wr"][v]:
+                      return 0.0, f"window violated for {v+1}"
+              cost, T = 0.0, inst["L0"]
+              for v in perm:
+                  cost += inst["pin"][v]*T + inst["pout"][v]*inst["O"][v]
+                  T += inst["O"][v]
+              if cost > inst["B"] + 1e-6:
+                  return 0.0, f"budget {cost:.1f} > {inst['B']:.1f}"
+              G = sum(inst["S"][perm[k]][perm[k+1]] for k in range(N-1))
+              E = sum(inst["R"][perm[k]][perm[k+1]] for k in range(N-1))
+              Qs = sum(inst["Q"][v] for v in perm)
+              U = Qs + 100*(N-1)
+              qual = 1.0 if U == 0 else (Qs + G)/U
+              pts = 100.0*qual*math.exp(-cost/inst["B"])*math.exp(-0.002*E)
+              return pts, f"cost={cost:.0f}/{inst['B']:.0f} G={G:.1f} E={E:.3f} Q={Qs:.0f}"
+
+          files = sorted(glob.glob("tests/*.in"))
+          if not files:
+              print("no tests/*.in found"); sys.exit(0)
+
+          got = {}
+          for f in files:
+              src = open(f).read()
+              try:
+                  r = subprocess.run(["./solver_engine"], input=src,
+                                     capture_output=True, text=True, timeout=30)
+              except subprocess.TimeoutExpired:
+                  print(f"{f}: TIMEOUT"); got[os.path.basename(f)] = 0.0; continue
+              pts, why = score(parse_in(src), r.stdout)
+              got[os.path.basename(f)] = pts
+              print(f"{os.path.basename(f):22s} {pts:9.4f}  [{why}]")
+              print(f"    perm: {r.stdout.strip()[:120]}")
+
+          print("-"*66)
+          print(f"TOTAL {sum(got.values()):9.4f} over {len(got)} tests")
+
+          # hard gates — fail the workflow on regression
+          gates = {"example1.in": 14.07149, "example2.in": 0.18363}
+          bad = []
+          for k, v in gates.items():
+              if k in got and got[k] < v*0.999:
+                  bad.append(f"{k}: {got[k]:.5f} < {v:.5f}")
+          if bad:
+              print("GATE FAILED:"); [print("  "+b) for b in bad]; sys.exit(1)
+          print("GATE PASSED")
+          PY
