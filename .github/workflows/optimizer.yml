@@ -103,96 +103,130 @@
 
 
 
-
-name: Manual Qwen Optimization Worker
+name: Qwen Optimization Worker
 
 on:
   workflow_dispatch:
     inputs:
       worker_id:
-        description: 'Worker ID / Strategy Tag (e.g. worker-1, smith-focus, temperature-tune)'
+        description: 'Strategy tag (worker-1, smith-focus, risk-heavy, ...)'
         required: false
         default: 'worker-1'
         type: string
 
 permissions:
   contents: write
+  actions: write          # required for workflow_dispatch re-trigger
+
+concurrency:
+  group: qwen-worker-${{ inputs.worker_id }}
+  cancel-in-progress: false
 
 jobs:
-  run-optimization:
+  optimize:
     runs-on: ubuntu-latest
-    timeout-minutes: 340 # 5h 40m hard limit
+    timeout-minutes: 350        # Actions hard cap 360; leave 10 min for commit+dispatch
 
     steps:
-      - name: Checkout Codebase
+      - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: true
 
-      - name: Configure Git & Ignore Build Artifacts
+      - name: Configure Git & .gitignore
         run: |
-          git config --global user.name "Qwen Optimization Agent"
+          git config --global user.name  "Qwen Optimization Agent"
           git config --global user.email "actions@github.com"
           touch .gitignore
-          for pat in "solver_engine" "bench_tests/" "_test_bake*" "_solver_runtime.cpp" "ollama.log" "*.o" "__pycache__/"; do
+          for pat in "solver_engine" "scorer" "engine" \
+                     "bench_tests/" "ollama.log" "*.o" "*.out" \
+                     "__pycache__/" ".venv/" ".pytest_cache/"; do
             grep -qxF "$pat" .gitignore || echo "$pat" >> .gitignore
           done
 
-      - name: Setup Python Environment
+      - name: Setup Python 3.10
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
 
-      - name: Install System Tools & C++ Compiler
+      - name: Install System Tools
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y g++ build-essential curl
+          sudo apt-get install -y g++ build-essential curl bc
 
       - name: Install Python Dependencies
-        run: |
-          pip install requests
+        run: pip install requests numpy
 
       - name: Install & Start Ollama
         run: |
           curl -fsSL https://ollama.com/install.sh | sh
           nohup ollama serve > ollama.log 2>&1 &
-          echo "Waiting for Ollama to start..."
-          until curl -sf http://127.0.0.1:11434/api/tags >/dev/null; do
+          for i in $(seq 1 60); do
+            curl -sf http://127.0.0.1:11434/api/tags >/dev/null && break
             sleep 1
           done
-          echo "Ollama is ready!"
 
-      - name: Pull Local Qwen Coder Model
+      - name: Pull Model
         run: |
-          echo "Downloading Qwen2.5-Coder 1.5B..."
           ollama pull qwen2.5-coder:1.5b
-          echo "Model downloaded successfully!"
+          # Uncomment when you want source patches (7B, ~4.7 GB, slower but writes C++):
+          # ollama pull qwen2.5-coder:7b
 
-      - name: Run 5.25-Hour Hive-Mind Optimization Loop
-        env:
-          WORKER_ID: "${{ inputs.worker_id }}-${{ github.run_number }}"
-          RUN_TAG: "${{ github.run_id }}_${{ github.run_attempt }}"
+      - name: Build Fixed Engine
         run: |
-          python -u optimizer.py
+          # engine.cpp is fixed; config.h is the only file the LLM is allowed to edit
+          g++ -O3 -march=native -std=c++17 engine.cpp -o solver_engine
+          echo "engine built: $(ls -l solver_engine)"
 
-      - name: Final Sync Backup (If Any Unpushed Changes Remain)
+      - name: Generate Corpus (cached across runs)
+        run: |
+          if [ ! -d bench_tests ] || [ $(ls bench_tests 2>/dev/null | wc -l) -lt 512 ]; then
+            python gen_corpus.py --out bench_tests --families 8 --seeds 64
+            # ships: pure-gain, pure-cost, risk-heavy, budget-critical,
+            #        dense-DAG, tight-window, small-N(≤16), uniform-random
+          else
+            echo "Corpus present: $(ls bench_tests | wc -l) files"
+          fi
+
+      - name: Bootstrap State
+        run: python bootstrap_state.py
+
+      - name: Run Optimization Loop
+        env:
+          WORKER_ID:        "${{ inputs.worker_id }}-${{ github.run_number }}"
+          RUN_TAG:          "${{ github.run_id }}_${{ github.run_attempt }}"
+          OLLAMA_URL:       "http://127.0.0.1:11434"
+          OLLAMA_MODEL:     "qwen2.5-coder:1.5b"
+          TIME_BUDGET_MIN:  "300"        # hard stop inside optimizer
+        run: python -u optimizer.py
+
+      - name: Gate & Rollback
+        if: always()
+        run: python gate.py || true
+
+      - name: Commit Best Artifacts
         if: always()
         run: |
           BRANCH=${GITHUB_REF##*/}
-          if ! git diff --quiet || [ -n "$(git ls-files --others --exclude-standard hive_memory/)" ]; then
-            for i in 1 2 3 4 5; do
-              git add best_solution.cpp best_cfg.txt best_score.txt memory.txt evolution_log.csv hive_memory/ 2>/dev/null || true
-              SCORE=$(cat best_score.txt 2>/dev/null || echo "Update")
-              git commit -m "Worker [${{ inputs.worker_id }}-${{ github.run_number }}]: Best Score $SCORE [skip ci]" || exit 0
-              git pull --rebase origin "$BRANCH" || { git rebase --abort || true; }
-              git push origin "$BRANCH" && break
-              sleep $((RANDOM % 5 + 2))
-            done
+          git add -A \
+            best_config.h best_source.cpp best_score.txt \
+            champion.json evolution_log.csv \
+            memory/playbook.md memory/scoreboard.json memory/rejected.log \
+            2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "no changes"; exit 0
           fi
-      - name: Execute Scheduler to Trigger Restart Loop
+          SCORE=$(cat best_score.txt 2>/dev/null || echo "?")
+          git commit -m "Worker [${{ inputs.worker_id }}-${{ github.run_number }}] best=$SCORE [skip ci]"
+          for i in 1 2 3 4 5; do
+            git pull --rebase origin "$BRANCH" || git rebase --abort || true
+            git push origin "$BRANCH" && break
+            sleep $((RANDOM % 5 + 2))
+          done
+
+      - name: Scheduler (re-dispatch if in window)
         if: always()
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
-        run: |
-          echo "Starting scheduler.py..."
-          python scheduler.py
+        run: python scheduler.py
