@@ -1981,51 +1981,45 @@ def atomic_write(path, content):
 
 # ----------------------------------------------- CF 2291A parser and scorer
 def parse_instance(text):
-    """Parse CF 2291A instance. Raises ValueError on malformed input."""
-    toks = text.split()
-    it = iter(toks)
+    def F(s):
+        return float(s)
 
-    def nxt():
-        try:
-            return next(it)
-        except StopIteration:
-            raise ValueError("input truncated")
+    def I(s):
+        return int(round(float(s)))
 
-    N = int(nxt()); L0 = int(nxt()); B = int(nxt())
-    if not (1 <= N <= 500):        raise ValueError(f"N={N}")
-    if not (1 <= L0 <= 200000):    raise ValueError(f"L0={L0}")
-    if not (1 <= B <= 10**15):     raise ValueError(f"B={B}")
+    t = text.split()
+    p = [0]
 
-    Q    = [0.0] * N
-    O    = [0]   * N
-    pin  = [0]   * N
-    pout = [0]   * N
-    for i in range(N):
-        Q[i] = float(nxt()); O[i] = int(nxt()); pin[i] = int(nxt()); pout[i] = int(nxt())
+    def take():
+        i = p[0]
+        p[0] += 1
+        return t[i]
 
-    S = [[0.0] * N for _ in range(N)]
-    for i in range(N):
-        for j in range(N):
-            S[i][j] = float(nxt())
+    N  = I(take())
+    L0 = F(take())
+    B  = F(take())
 
-    R = [[0.0] * N for _ in range(N)]
-    for i in range(N):
-        for j in range(N):
-            R[i][j] = float(nxt())
+    Q, O, pin, pout = [], [], [], []
+    for _ in range(N):
+        Q.append(I(take()))
+        O.append(F(take()))
+        pin.append(F(take()))
+        pout.append(F(take()))
 
-    M = int(nxt())
+    S = [[F(take()) for _ in range(N)] for _ in range(N)]
+    R = [[F(take()) for _ in range(N)] for _ in range(N)]
+
+    M = I(take())
     edges = []
     for _ in range(M):
-        u = int(nxt()) - 1; v = int(nxt()) - 1
-        edges.append((u, v))
+        edges.append((I(take()) - 1, I(take()) - 1))
 
     windows = []
     for _ in range(N):
-        l = int(nxt()); r = int(nxt())
-        windows.append((l, r))
+        windows.append((I(take()) - 1, I(take()) - 1))
 
-    return {"N": N, "L0": L0, "B": B, "Q": Q, "O": O, "pin": pin, "pout": pout,
-            "S": S, "R": R, "edges": edges, "windows": windows}
+    return dict(N=N, L0=L0, B=B, Q=Q, O=O, pin=pin, pout=pout,
+                S=S, R=R, edges=edges, windows=windows)
 
 
 def score_output(inst, out_text):
