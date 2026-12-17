@@ -21,7 +21,7 @@ int  winL[MAXN], winR[MAXN];
 vector<int> adj[MAXN], radj[MAXN];
 uint64_t reach_[MAXN][MAXW];
 double Qsum, U, costBase;
-bool hasSM, hasR;
+bool hasSMat, hasRMat;
 
 // ---- Time ----
 chrono::steady_clock::time_point T0;
@@ -111,16 +111,16 @@ void parseInput() {
     costBase = L0 * sumPin + sumPoutO;
     U = Qsum + 100.0 * (N - 1);
 
-    hasSM = hasR = false;
+    hasSMat = hasRMat = false;
     for (int i = 0; i < N; i++)
         for (int j = 0; j < N; j++) {
             Smat[i][j] = readDouble();
-            if (Smat[i][j] > 1e-9) hasSM = true;
+            if (Smat[i][j] > 1e-9) hasSMat = true;
         }
     for (int i = 0; i < N; i++)
         for (int j = 0; j < N; j++) {
             Rmat[i][j] = readDouble();
-            if (Rmat[i][j] > 1e-9) hasR = true;
+            if (Rmat[i][j] > 1e-9) hasRMat = true;
         }
 
     M = (int)readLong();
@@ -152,7 +152,7 @@ void computeReach() {
             if ((reach_[i][k >> 6] >> (k & 63)) & 1)
                 for (int w = 0; w < W; w++) reach_[i][w] |= reach_[k][w];
 }
-inline bool hasR(int u, int v) { return (reach_[u][v >> 6] >> (v & 63)) & 1ULL; }
+inline bool reachable(int u, int v) { return (reach_[u][v >> 6] >> (v & 63)) & 1ULL; }
 
 // ---- Find ANY feasible permutation (EDF + random retry) ----
 bool findFeasible() {
@@ -236,7 +236,7 @@ inline bool feasSwapAdj(int k) {
     int a = perm[k], b = perm[k + 1];
     if (k + 1 < winL[a] || k + 1 > winR[a]) return false;
     if (k     < winL[b] || k     > winR[b]) return false;
-    if (hasR(a, b)) return false;
+    if (reachable(a, b)) return false;
     return true;
 }
 inline bool feasSwap(int i, int j) {
@@ -245,8 +245,8 @@ inline bool feasSwap(int i, int j) {
     int a = perm[i], b = perm[j];
     if (j < winL[a] || j > winR[a]) return false;
     if (i < winL[b] || i > winR[b]) return false;
-    for (int m = i + 1; m <= j; m++) if (hasR(a, perm[m])) return false;
-    for (int m = i; m < j; m++)      if (hasR(perm[m], b)) return false;
+    for (int m = i + 1; m <= j; m++) if (reachable(a, perm[m])) return false;
+    for (int m = i; m < j; m++)      if (reachable(perm[m], b)) return false;
     return true;
 }
 inline bool feasMove(int i, int j) {
@@ -257,13 +257,13 @@ inline bool feasMove(int i, int j) {
         for (int m = i + 1; m <= j; m++) {
             int x = perm[m];
             if (m - 1 < winL[x] || m - 1 > winR[x]) return false;
-            if (hasR(a, x)) return false;
+            if (reachable(a, x)) return false;
         }
     } else {
         for (int m = j; m < i; m++) {
             int x = perm[m];
             if (m + 1 < winL[x] || m + 1 > winR[x]) return false;
-            if (hasR(x, a)) return false;
+            if (reachable(x, a)) return false;
         }
     }
     return true;
