@@ -165,7 +165,7 @@ bool findFeasible() {
         bool ok = true;
         while (cur < N) {
             int best = -1;
-            double bestKey = 0;
+            [[maybe_unused]] double bestKey = 0;
             bool randomize = (attempt >= 20);
             vector<int> cands;
             for (int i = 0; i < N; i++) {
